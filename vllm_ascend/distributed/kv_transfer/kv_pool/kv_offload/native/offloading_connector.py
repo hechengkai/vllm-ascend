@@ -62,6 +62,40 @@ def _kernel_block_rows(part: torch.Tensor) -> torch.Tensor:
     return raw.as_strided((part.shape[0], width), (stride, 1), part.storage_offset() * itemsize)
 
 
+def _same_storage(left: torch.Tensor, right: torch.Tensor) -> bool:
+    return left.device == right.device and left.untyped_storage().data_ptr() == right.untyped_storage().data_ptr()
+
+
+def _find_full_row(parts: Sequence[torch.Tensor], num_blocks: int, page_bytes: int) -> torch.Tensor | None:
+    """Find a dense producer view that already contains every component."""
+    # Only the widest dense row can contain all the others.
+    dense = (part for part in parts if part[:1].is_contiguous())
+    full = max(dense, key=lambda part: part[0].nbytes, default=None)
+    if full is None:
+        return None
+
+    width = full[0].nbytes
+    rows_per_page, remainder = divmod(page_bytes, width)
+    if remainder or min(part.shape[0] for part in parts) < num_blocks * rows_per_page:
+        return None
+
+    row_stride = full.stride(0) * full.element_size()
+    for part in parts:
+        if not _same_storage(part, full):
+            return None
+        if part.stride(0) * part.element_size() != row_stride:
+            return None
+        # Equal strides make the first row representative of every row.
+        # Include holes in a strided alias when locating its last byte.
+        row = part[0]
+        last_element = sum((size - 1) * stride for size, stride in zip(row.shape, row.stride()))
+        start = row.data_ptr() - full.data_ptr()
+        end = start + (last_element + 1) * row.element_size()
+        if start < 0 or end > width:
+            return None
+    return full
+
+
 def _interleaved_page_views(
     rows: tuple[torch.Tensor, ...], num_blocks: int, factor: int
 ) -> tuple[tuple[torch.Tensor, int], ...]:
@@ -71,7 +105,7 @@ def _interleaved_page_views(
     for i, row in enumerate(rows):
         start, stride, width = row.data_ptr(), row.stride(0), row.shape[1]
         for other in rows[:i]:
-            if row.device != other.device or row.untyped_storage().data_ptr() != other.untyped_storage().data_ptr():
+            if not _same_storage(row, other):
                 continue
             other_start, other_stride, other_width = other.data_ptr(), other.stride(0), other.shape[1]
             if start >= other_start + (required - 1) * other_stride + other_width:
@@ -87,8 +121,7 @@ def _interleaved_page_views(
         if runs:
             prev = runs[-1]
             if (
-                prev.device == row.device
-                and prev.untyped_storage().data_ptr() == row.untyped_storage().data_ptr()
+                _same_storage(prev, row)
                 and prev.stride(0) == stride
                 and prev.data_ptr() + prev.shape[1] == start
                 and prev.shape[1] + width <= stride
@@ -122,28 +155,10 @@ def _canonicalize_split_cache(
     if any(part.ndim == 0 or part.numel() == 0 for part in parts) or unpadded_page_size_bytes <= 0:
         raise ValueError("Ascend KV cache pages and components must be non-empty and have a block dimension")
 
-    # A producer can expose a complete contiguous row and aliases into that
-    # row. Check the physical span of each alias (it may itself be strided).
     if len(parts) > 1:
-        for full in sorted(parts, key=lambda part: part[0].nbytes, reverse=True):
-            size = full[0].nbytes
-            factor, remainder = divmod(unpadded_page_size_bytes, size)
-            if remainder or not full[:1].is_contiguous() or full.shape[0] < num_blocks * factor:
-                continue
-            for part in parts:
-                span = 1 + sum((n - 1) * s for n, s in zip(part.shape[1:], part.stride()[1:]))
-                if (
-                    part.device != full.device
-                    or part.untyped_storage().data_ptr() != full.untyped_storage().data_ptr()
-                    or part.stride(0) * part.element_size() != full.stride(0) * full.element_size()
-                    or part.shape[0] < num_blocks * factor
-                    or part.data_ptr() < full.data_ptr()
-                    or part.data_ptr() + span * part.element_size() > full.data_ptr() + size
-                ):
-                    break
-            else:
-                parts = (full,)
-                break
+        full = _find_full_row(parts, num_blocks, unpadded_page_size_bytes)
+        if full is not None:
+            parts = (full,)
 
     rows = tuple(_kernel_block_rows(part) for part in parts)
     sizes = tuple(row.shape[1] for row in rows)
