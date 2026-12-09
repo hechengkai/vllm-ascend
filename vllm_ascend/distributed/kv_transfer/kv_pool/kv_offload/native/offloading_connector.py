@@ -111,7 +111,8 @@ def _blocks_overlap(left: torch.Tensor, right: torch.Tensor) -> bool:
 
     left_stride, right_stride = left.stride(0), right.stride(0)
     if left_stride == right_stride:
-        # The relative positions repeat every block.
+        # Within one stride, the right interval can overlap the current
+        # left block at its start or extend into the next left block.
         offset = (right_start - left_start) % left_stride
         return offset < left.shape[1] or offset + right.shape[1] > left_stride
 
@@ -133,6 +134,8 @@ def _coalesce_interleaved_parts(parts: Sequence[torch.Tensor]) -> list[torch.Ten
     views: list[torch.Tensor] = []
     for row in parts:
         start, stride, width = row.data_ptr(), row.stride(0), row.shape[1]
+        # In [K0 V0 pad][K1 V1 pad], K and V can share a view of [Ki Vi].
+        # Its row stride still includes the padding between kernel blocks.
         if views:
             prev = views[-1]
             if (
@@ -167,6 +170,8 @@ def _canonicalize_split_cache(
         if full is not None:
             parts = (full,)
 
+    # One row from each component makes one kernel block. Dividing payload
+    # bytes by payload bytes gives the number of kernel blocks per manager page.
     part_block_bytes = tuple(part[0].nbytes for part in parts)
     factor, remainder = divmod(unpadded_page_size_bytes, sum(part_block_bytes))
     if remainder:
@@ -193,10 +198,11 @@ def _canonicalize_split_cache(
         if factor == 1 or tensor.stride(0) == tensor.shape[1]:
             views.append(ref.view(num_blocks, page_size_bytes))
         else:
-            # Each kernel block position is a contiguous transfer region.
+            # Keep one view per kernel-block position. Row i of every view
+            # still selects manager block i, and the copy skips the gaps.
             views.extend(ref.view(num_blocks, factor, tensor.shape[1]).unbind(1))
-    # A layer mapping describes one complete producer view. Joining several
-    # components in storage order is sufficient only for local CPU offload.
+    # The mapping uses offsets in the producer's original page. A single
+    # merged K/V view can be copied locally without proving those offsets match.
     if len(parts) != 1 or len(views) != 1:
         mapping = None
     return views, mapping
@@ -220,6 +226,8 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
         # diverge from GPULoadStoreSpec.group_sizes and misalign block ids.
         selected_group_ids = get_offloading_group_ids(kv_cache_config)
         selected_groups = tuple(kv_cache_config.kv_cache_groups[group_id] for group_id in selected_group_ids)
+        # Upstream registers the whole batch at once. A mixed batch needs
+        # one shared ref table for both its native tensors and its split views.
         if all(isinstance(kv_caches[name], torch.Tensor) for group in selected_groups for name in group.layer_names):
             super().register_kv_caches(kv_caches)  # type: ignore[arg-type]
             return
