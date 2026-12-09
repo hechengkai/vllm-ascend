@@ -7,6 +7,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import replace
+from itertools import combinations
 
 import torch
 from vllm.config import VllmConfig
@@ -97,26 +98,41 @@ def _find_full_row(parts: Sequence[torch.Tensor], num_blocks: int, page_bytes: i
     return full
 
 
-def _coalesce_interleaved_parts(parts: tuple[torch.Tensor, ...]) -> list[torch.Tensor]:
-    """Combine components that are adjacent in each physical block."""
-    num_blocks = parts[0].shape[0]
-    views: list[torch.Tensor] = []
-    for i, row in enumerate(parts):
-        start, stride, width = row.data_ptr(), row.stride(0), row.shape[1]
-        for other in parts[:i]:
-            if not _same_storage(row, other):
-                continue
-            other_start, other_stride, other_width = other.data_ptr(), other.stride(0), other.shape[1]
-            if start >= other_start + (num_blocks - 1) * other_stride + other_width:
-                continue
-            if other_start >= start + (num_blocks - 1) * stride + width:
-                continue
-            # In a shared repeating slab, disjoint offsets modulo the common
-            # stride prove that no pair of rows overlaps, including later pages.
-            offset = (start - other_start) % stride
-            if stride != other_stride or offset < other_width or offset + width > stride:
-                raise ValueError("Cannot establish disjoint Ascend KV cache component rows")
+def _blocks_overlap(left: torch.Tensor, right: torch.Tensor) -> bool:
+    """Whether two physical-block views contain any of the same bytes."""
+    if left.device != right.device or left.shape[0] == 0:
+        return False
+    if left.data_ptr() > right.data_ptr():
+        left, right = right, left
+    left_start, right_start = left.data_ptr(), right.data_ptr()
+    last_left = left[-1].data_ptr()
+    if last_left + left.shape[1] <= right_start:
+        return False
 
+    left_stride, right_stride = left.stride(0), right.stride(0)
+    if left_stride == right_stride:
+        # The relative positions repeat every block.
+        offset = (right_start - left_start) % left_stride
+        return offset < left.shape[1] or offset + right.shape[1] > left_stride
+
+    # Different strides can overlap after the first block. Advance the
+    # interval that ends first until we find an overlap or exhaust a view.
+    last_right = right[-1].data_ptr()
+    while left_start <= last_left and right_start <= last_right:
+        if left_start + left.shape[1] <= right_start:
+            left_start += left_stride
+        elif right_start + right.shape[1] <= left_start:
+            right_start += right_stride
+        else:
+            return True
+    return False
+
+
+def _coalesce_interleaved_parts(parts: Sequence[torch.Tensor]) -> list[torch.Tensor]:
+    """Combine components that are adjacent in each physical block."""
+    views: list[torch.Tensor] = []
+    for row in parts:
+        start, stride, width = row.data_ptr(), row.stride(0), row.shape[1]
         if views:
             prev = views[-1]
             if (
@@ -125,7 +141,7 @@ def _coalesce_interleaved_parts(parts: tuple[torch.Tensor, ...]) -> list[torch.T
                 and prev.data_ptr() + prev.shape[1] == start
                 and prev.shape[1] + width <= stride
             ):
-                views[-1] = prev.as_strided((num_blocks, prev.shape[1] + width), (stride, 1))
+                views[-1] = prev.as_strided((row.shape[0], prev.shape[1] + width), (stride, 1))
                 continue
         views.append(row)
 
@@ -136,7 +152,8 @@ def _canonicalize_split_cache(
     cache_parts: Sequence[torch.Tensor],
     num_blocks: int,
     unpadded_page_size_bytes: int,
-) -> tuple[tuple[torch.Tensor, int], ...]:
+    mapping: CanonicalPageMapping | None = None,
+) -> tuple[list[torch.Tensor], CanonicalPageMapping | None]:
     """Canonicalize separate K/V, scale, or recurrent-state tensors."""
     parts = tuple(cache_parts)
     if not parts or any(not isinstance(part, torch.Tensor) for part in parts):
@@ -163,20 +180,26 @@ def _canonicalize_split_cache(
 
     # group_kernel_blocks groups all input rows. Extra physical capacity is
     # not part of a manager page, so bound the input before grouping.
-    block_views = tuple(_make_int8_block_view(part)[:required_blocks] for part in parts)
+    block_views = [_make_int8_block_view(part)[:required_blocks] for part in parts]
+    if any(_blocks_overlap(left, right) for left, right in combinations(block_views, 2)):
+        raise ValueError("Ascend KV cache components must have disjoint physical blocks")
     if factor > 1 and any(tensor.stride(0) > tensor.shape[1] for tensor in block_views):
-        block_views = tuple(_coalesce_interleaved_parts(block_views))
+        block_views = _coalesce_interleaved_parts(block_views)
 
     views = []
     for tensor in block_views:
         ref = group_kernel_blocks(tensor, num_blocks)
         page_size_bytes = factor * tensor.shape[1]
         if factor == 1 or tensor.stride(0) == tensor.shape[1]:
-            views.append((ref.view(num_blocks, page_size_bytes), page_size_bytes))
+            views.append(ref.view(num_blocks, page_size_bytes))
         else:
             # Each kernel block position is a contiguous transfer region.
-            views.extend((view, view.shape[1]) for view in ref.unbind(1))
-    return tuple(views)
+            views.extend(ref.view(num_blocks, factor, tensor.shape[1]).unbind(1))
+    # A layer mapping describes one complete producer view. Joining several
+    # components in storage order is sufficient only for local CPU offload.
+    if len(parts) != 1 or len(views) != 1:
+        mapping = None
+    return views, mapping
 
 
 class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
@@ -283,30 +306,14 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
 
                             layer = self.vllm_config.compilation_config.static_forward_context[layer_name]
                             layer_cache = hisparse_indexer_transfer_views(layer_cache, layer)
-                        views = _canonicalize_split_cache(
+                        views, mapping = _canonicalize_split_cache(
                             layer_cache,
                             num_blocks,
                             layer_kv_cache_spec.unpadded_page_size_bytes,
+                            mappings.get(layer_name),
                         )
-                        # Keep an existing layer mapping only if a producer component
-                        # itself covers the whole view. Joining K/V in physical order
-                        # proves local DMA is safe, not a canonical cross-rank order.
-                        mapping = None
-                        if len(views) == 1 and layer_name in mappings:
-                            page, size = views[0]
-                            if any(
-                                part.data_ptr() == page.data_ptr()
-                                and (part[0].nbytes == size or part[0].nbytes == part.stride(0) * part.element_size())
-                                for part in layer_cache
-                            ):
-                                mapping = mappings[layer_name]
-                        for view, copy_size_bytes in views:
-                            add_view(
-                                layer_name,
-                                view,
-                                copy_size_bytes,
-                                mapping,
-                            )
+                        for view in views:
+                            add_view(layer_name, view, view.shape[1], mapping)
                     else:
                         raise TypeError(f"Unsupported KV cache type for {layer_name}: {type(layer_cache).__name__}")
                 elif isinstance(layer_kv_cache_spec, MambaSpec):
@@ -322,12 +329,13 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                             f"tensors={unpadded_page_size_bytes}, "
                             f"spec={expected_page_size_bytes}"
                         )
-                    for view, copy_size_bytes in _canonicalize_split_cache(
+                    views, _ = _canonicalize_split_cache(
                         layer_cache,
                         num_blocks,
                         unpadded_page_size_bytes,
-                    ):
-                        add_view(layer_name, view, copy_size_bytes)
+                    )
+                    for view in views:
+                        add_view(layer_name, view, view.shape[1])
                 else:
                     raise NotImplementedError(f"Unsupported KV cache spec: {type(layer_kv_cache_spec).__name__}")
 

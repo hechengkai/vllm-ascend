@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -12,7 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
 )
 from vllm.utils.math_utils import round_up
 from vllm.v1.kv_cache_interface import MambaSpec
-from vllm.v1.kv_offload.base import CanonicalKVCaches, GPULoadStoreSpec, OffloadingWorker
+from vllm.v1.kv_offload.base import CanonicalKVCaches, CanonicalPageMapping, GPULoadStoreSpec, OffloadingWorker
 from vllm.v1.kv_offload.config import (
     OffloadingCacheConfig,
     OffloadingConfig,
@@ -162,41 +163,39 @@ def test_split_kv_cache_is_canonicalized_without_copy() -> None:
     key = torch.empty((4, 2, 3), dtype=torch.bfloat16)
     value = torch.empty((4, 2, 3), dtype=torch.bfloat16)
 
-    views = _canonicalize_split_cache(
+    views, _ = _canonicalize_split_cache(
         (key, value),
         num_blocks=4,
         unpadded_page_size_bytes=24,
     )
 
     assert len(views) == 2
-    assert [view.shape for view, _ in views] == [(4, 12), (4, 12)]
-    assert [copy_size for _, copy_size in views] == [12, 12]
-    assert views[0][0].data_ptr() == key.data_ptr()
-    assert views[1][0].data_ptr() == value.data_ptr()
+    assert [view.shape for view in views] == [(4, 12), (4, 12)]
+    assert views[0].data_ptr() == key.data_ptr()
+    assert views[1].data_ptr() == value.data_ptr()
 
 
 def test_split_kv_cache_coalesces_kernel_blocks() -> None:
     key = torch.empty((8, 2), dtype=torch.int8)
     value = torch.empty((8, 2), dtype=torch.int8)
 
-    views = _canonicalize_split_cache(
+    views, _ = _canonicalize_split_cache(
         (key, value),
         num_blocks=4,
         unpadded_page_size_bytes=8,
     )
 
-    assert [view.shape for view, _ in views] == [(4, 4), (4, 4)]
-    assert [copy_size for _, copy_size in views] == [4, 4]
+    assert [view.shape for view in views] == [(4, 4), (4, 4)]
 
 
 def test_split_cache_groups_only_configured_kernel_blocks() -> None:
     # The ninth physical row is spare capacity. Only the first eight belong
     # to the four manager blocks, even when the two components share a slab.
     cache = torch.arange(9 * 6, dtype=torch.int8).view(9, 6)
-    views = _canonicalize_split_cache((cache[:, :2], cache[:, 2:4]), num_blocks=4, unpadded_page_size_bytes=8)
+    views, _ = _canonicalize_split_cache((cache[:, :2], cache[:, 2:4]), num_blocks=4, unpadded_page_size_bytes=8)
     assert len(views) == 2
-    for slot, (view, size) in enumerate(views):
-        assert size == 4
+    for slot, view in enumerate(views):
+        assert view.shape == (4, 4)
         assert view.stride() == (12, 1)
         torch.testing.assert_close(view, cache[slot:8:2, :4])
 
@@ -205,16 +204,16 @@ def test_extra_physical_blocks_do_not_hide_separate_value_cache() -> None:
     key = torch.empty((10, 2), dtype=torch.int8)
     value = torch.empty((10, 2), dtype=torch.int8)
 
-    views = _canonicalize_split_cache(
+    views, _ = _canonicalize_split_cache(
         (key, value),
         num_blocks=4,
         unpadded_page_size_bytes=4,
     )
 
     assert len(views) == 2
-    assert [view.shape for view, _ in views] == [(4, 2), (4, 2)]
-    assert views[0][0].data_ptr() == key.data_ptr()
-    assert views[1][0].data_ptr() == value.data_ptr()
+    assert [view.shape for view in views] == [(4, 2), (4, 2)]
+    assert views[0].data_ptr() == key.data_ptr()
+    assert views[1].data_ptr() == value.data_ptr()
 
 
 def test_split_kv_cache_prefers_complete_overlapping_view() -> None:
@@ -222,22 +221,22 @@ def test_split_kv_cache_prefers_complete_overlapping_view() -> None:
     key = full[:, :4]
     scale = full[:, 4:]
 
-    views = _canonicalize_split_cache(
+    views, _ = _canonicalize_split_cache(
         (key, scale, full),
         num_blocks=4,
         unpadded_page_size_bytes=8,
     )
 
     assert len(views) == 1
-    assert views[0][0].data_ptr() == full.data_ptr()
-    assert views[0][0].shape == (4, 8)
-    assert views[0][1] == 8
+    assert views[0].data_ptr() == full.data_ptr()
+    assert views[0].shape == (4, 8)
 
 
 def test_full_page_can_contain_a_strided_alias() -> None:
     full = torch.arange(24, dtype=torch.int8).view(3, 8)
-    ((view, size),) = _canonicalize_split_cache((full[:, ::2], full), 3, 8)
-    assert size == 8
+    mapping = Mock(spec=CanonicalPageMapping)
+    (view,), result_mapping = _canonicalize_split_cache((full[:, ::2], full), 3, 8, mapping)
+    assert result_mapping is mapping
     assert view.data_ptr() == full.data_ptr()
     torch.testing.assert_close(view, full)
 
@@ -354,10 +353,13 @@ def test_worker_restores_interleaved_page_payload_only(
     torch.testing.assert_close(raw, expected)
 
 
-def test_interleaved_page_rejects_overlapping_components() -> None:
+@pytest.mark.parametrize("factor", [1, 2])
+def test_interleaved_page_rejects_overlapping_components(factor: int) -> None:
     rows = torch.empty((6, 8), dtype=torch.int8)
     with pytest.raises(ValueError, match="disjoint"):
-        _canonicalize_split_cache((rows[:, :4], rows[:, 2:6]), num_blocks=3, unpadded_page_size_bytes=16)
+        _canonicalize_split_cache(
+            (rows[:, :4], rows[:, 2:6]), num_blocks=6 // factor, unpadded_page_size_bytes=8 * factor
+        )
 
 
 def test_interleaved_page_rejects_overlap_in_later_rows() -> None:
@@ -366,6 +368,21 @@ def test_interleaved_page_rejects_overlap_in_later_rows() -> None:
     value = raw.as_strided((6, 2), (6, 1), 4)
     with pytest.raises(ValueError, match="disjoint"):
         _canonicalize_split_cache((key, value), num_blocks=3, unpadded_page_size_bytes=8)
+
+
+def test_split_cache_rejects_overlapping_dense_planes() -> None:
+    rows = torch.empty((7, 4), dtype=torch.int8)
+    with pytest.raises(ValueError, match="disjoint"):
+        _canonicalize_split_cache((rows[:-1], rows[1:]), num_blocks=3, unpadded_page_size_bytes=16)
+
+
+def test_split_cache_accepts_disjoint_rows_with_different_strides() -> None:
+    raw = torch.arange(64, dtype=torch.int8)
+    key = raw.as_strided((6, 2), (8, 1), 0)
+    value = raw.as_strided((6, 2), (4, 1), 2)
+    views, _ = _canonicalize_split_cache((key, value), num_blocks=3, unpadded_page_size_bytes=8)
+    for view, expected in zip(views, (key[::2], key[1::2], value[::2], value[1::2]), strict=True):
+        torch.testing.assert_close(view, expected)
 
 
 def test_ascend_connector_worker_accepts_aligned_mamba_states(
