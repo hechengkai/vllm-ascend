@@ -12,7 +12,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
 )
 from vllm.utils.math_utils import round_up
 from vllm.v1.kv_cache_interface import MambaSpec
-from vllm.v1.kv_offload.base import CanonicalKVCaches, OffloadingWorker
+from vllm.v1.kv_offload.base import CanonicalKVCaches, GPULoadStoreSpec, OffloadingWorker
 from vllm.v1.kv_offload.config import (
     OffloadingCacheConfig,
     OffloadingConfig,
@@ -22,6 +22,7 @@ from vllm.v1.kv_offload.config import (
 )
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
 import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector as connector_mod
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
@@ -221,6 +222,14 @@ def test_split_kv_cache_prefers_complete_overlapping_view() -> None:
     assert views[0][1] == 8
 
 
+def test_full_page_can_contain_a_strided_alias() -> None:
+    full = torch.arange(24, dtype=torch.int8).view(3, 8)
+    ((view, size),) = _canonicalize_split_cache((full[:, ::2], full), 3, 8)
+    assert size == 8
+    assert view.data_ptr() == full.data_ptr()
+    torch.testing.assert_close(view, full)
+
+
 def test_split_kv_cache_rejects_noncontiguous_block_payload() -> None:
     key = torch.empty((4, 2, 3), dtype=torch.int8).transpose(1, 2)
     value = torch.empty((4, 3, 2), dtype=torch.int8)
@@ -278,6 +287,73 @@ def test_ascend_connector_worker_accepts_separate_kv_tensors(
         12,
         12,
     ]
+
+
+@pytest.mark.parametrize("middle_gap,tail_gap", [(0, 0), (0, 2), (2, 2)])
+def test_worker_restores_interleaved_page_payload_only(
+    monkeypatch: pytest.MonkeyPatch, middle_gap: int, tail_gap: int
+) -> None:
+    num_blocks, factor, width = 3, 7, 4
+    stride = 2 * width + middle_gap + tail_gap
+    raw = torch.arange(4 + num_blocks * factor * stride).to(torch.int8)
+    rows = raw[4:].view(-1, stride)
+    key = rows[:, :width]
+    value = rows[:, width + middle_gap : 2 * width + middle_gap]
+    layer = "self_attn"
+    spec = FullAttentionSpec(block_size=factor * 2, num_kv_heads=1, head_size=1, dtype=torch.bfloat16)
+    worker = AscendOffloadingConnectorWorker.__new__(AscendOffloadingConnectorWorker)
+    worker.kv_cache_config = SimpleNamespace(
+        num_blocks=num_blocks,
+        kv_cache_groups=[KVCacheGroupSpec([layer], spec)],
+        kv_cache_tensors=[],
+        prefix_cacheable_group_ids=(0,),
+        hisparse_host_num_blocks=None,
+    )
+    worker.vllm_config = object()
+    registered = []
+    worker._init_worker = registered.append
+    monkeypatch.setattr(connector_mod, "derive_canonical_mappings", lambda *args: {layer: object()})
+    worker.register_kv_caches({layer: (key.view(torch.bfloat16), value.view(torch.bfloat16))})
+    (canonical,) = registered
+    (refs,) = canonical.group_data_refs
+    expected_sizes = [spec.unpadded_page_size_bytes]
+    if middle_gap:
+        expected_sizes = [width] * (2 * factor)
+    elif tail_gap:
+        expected_sizes = [2 * width] * factor
+    assert [ref.page_size_bytes for ref in refs] == expected_sizes
+    assert all(ref.mapping is None for ref in refs)
+
+    # Store the last manager page, then restore into page zero. Compare the
+    # whole allocation so gaps, the initial offset and unrelated rows count.
+    expected = raw.clone()
+    expected_rows = expected[4:].view(-1, stride)
+    expected_rows[:factor, :width] = key[-factor:]
+    expected_rows[:factor, width + middle_gap : 2 * width + middle_gap] = value[-factor:]
+    last = num_blocks - 1
+    pointers = resolve_device_pointers(GPULoadStoreSpec([last], (1,), (0,)), canonical)
+    assert pointers.sizes.tolist() == expected_sizes
+    for ref, ptr in zip(refs, pointers.ptrs.tolist(), strict=True):
+        view = canonical.tensors[ref.tensor_idx].tensor
+        assert view[last].data_ptr() == ptr
+        assert view.stride() == (stride * factor, 1)
+        stored = view[last].clone()
+        view[0].copy_(stored)
+    torch.testing.assert_close(raw, expected)
+
+
+def test_interleaved_page_rejects_overlapping_components() -> None:
+    rows = torch.empty((6, 8), dtype=torch.int8)
+    with pytest.raises(ValueError, match="disjoint"):
+        _canonicalize_split_cache((rows[:, :4], rows[:, 2:6]), num_blocks=3, unpadded_page_size_bytes=16)
+
+
+def test_interleaved_page_rejects_overlap_in_later_rows() -> None:
+    raw = torch.empty(64, dtype=torch.int8)
+    key = raw.as_strided((6, 2), (8, 1), 0)
+    value = raw.as_strided((6, 2), (6, 1), 4)
+    with pytest.raises(ValueError, match="disjoint"):
+        _canonicalize_split_cache((key, value), num_blocks=3, unpadded_page_size_bytes=8)
 
 
 def test_ascend_connector_worker_accepts_aligned_mamba_states(

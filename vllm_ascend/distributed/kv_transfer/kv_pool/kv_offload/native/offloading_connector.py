@@ -44,56 +44,69 @@ from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 
-def _make_int8_block_view(
-    tensor: torch.Tensor,
-    num_blocks: int,
-    physical_blocks_per_manager_block: int,
-    bytes_per_physical_block: int,
-) -> torch.Tensor:
-    """Build a zero-copy ``[num_blocks, page_bytes]`` cache view."""
-    required_blocks = num_blocks * physical_blocks_per_manager_block
-    if tensor.ndim < 1 or tensor.shape[0] < required_blocks:
+def _kernel_block_rows(part: torch.Tensor) -> torch.Tensor:
+    """Alias one component as [physical blocks, contiguous payload bytes]."""
+    if not part[:1].is_contiguous():
         raise ValueError(
-            "KV cache tensor has too few physical blocks: "
-            f"shape={tuple(tensor.shape)}, num_blocks={num_blocks}, "
-            "physical_blocks_per_manager_block="
-            f"{physical_blocks_per_manager_block}"
+            "Cannot offload an Ascend KV cache whose block payload is "
+            f"non-contiguous: shape={tuple(part.shape)}, stride={part.stride()}"
         )
+    itemsize = part.element_size()
+    width = math.prod(part.shape[1:]) * itemsize
+    stride = part.stride(0) * itemsize
+    if stride < width:
+        raise ValueError(
+            f"Ascend KV cache blocks overlap in storage: stride_bytes={stride}, physical_block_bytes={width}"
+        )
+    raw = torch.empty(0, dtype=torch.int8, device=part.device).set_(part.untyped_storage())
+    return raw.as_strided((part.shape[0], width), (stride, 1), part.storage_offset() * itemsize)
 
-    element_size = tensor.element_size()
-    physical_stride_bytes = tensor.stride(0) * element_size
-    expected_stride = 1
-    for size, stride in zip(reversed(tensor.shape[1:]), reversed(tensor.stride()[1:])):
-        if size > 1 and stride != expected_stride:
-            raise ValueError(
-                "Cannot offload an Ascend KV cache whose block payload is "
-                f"non-contiguous: shape={tuple(tensor.shape)}, "
-                f"stride={tensor.stride()}"
-            )
-        expected_stride *= size
-    if physical_stride_bytes < bytes_per_physical_block:
-        raise ValueError(
-            "Ascend KV cache blocks overlap in storage: "
-            f"stride_bytes={physical_stride_bytes}, "
-            f"physical_block_bytes={bytes_per_physical_block}"
-        )
-    if physical_blocks_per_manager_block > 1 and physical_stride_bytes != bytes_per_physical_block:
-        raise ValueError(
-            "Cannot coalesce a non-contiguous Ascend KV cache layout: "
-            f"stride_bytes={physical_stride_bytes}, "
-            f"physical_block_bytes={bytes_per_physical_block}"
-        )
 
-    page_size_bytes = bytes_per_physical_block * physical_blocks_per_manager_block
-    manager_stride_bytes = physical_stride_bytes * physical_blocks_per_manager_block
-    byte_offset = tensor.storage_offset() * element_size
-    raw = torch.empty(0, dtype=torch.int8, device=tensor.device).set_(tensor.untyped_storage())
-    return torch.as_strided(
-        raw,
-        (num_blocks, page_size_bytes),
-        (manager_stride_bytes, 1),
-        byte_offset,
-    )
+def _interleaved_page_views(
+    rows: tuple[torch.Tensor, ...], num_blocks: int, factor: int
+) -> tuple[tuple[torch.Tensor, int], ...]:
+    """Join adjacent components within a kernel row; skip gaps between payloads."""
+    required = num_blocks * factor
+    runs: list[torch.Tensor] = []
+    for i, row in enumerate(rows):
+        start, stride, width = row.data_ptr(), row.stride(0), row.shape[1]
+        for other in rows[:i]:
+            if row.device != other.device or row.untyped_storage().data_ptr() != other.untyped_storage().data_ptr():
+                continue
+            other_start, other_stride, other_width = other.data_ptr(), other.stride(0), other.shape[1]
+            if start >= other_start + (required - 1) * other_stride + other_width:
+                continue
+            if other_start >= start + (required - 1) * stride + width:
+                continue
+            # In a shared repeating slab, disjoint offsets modulo the common
+            # stride prove that no pair of rows overlaps, including later pages.
+            offset = (start - other_start) % stride
+            if stride != other_stride or offset < other_width or offset + width > stride:
+                raise ValueError("Cannot establish disjoint Ascend KV cache component rows")
+
+        if runs:
+            prev = runs[-1]
+            if (
+                prev.device == row.device
+                and prev.untyped_storage().data_ptr() == row.untyped_storage().data_ptr()
+                and prev.stride(0) == stride
+                and prev.data_ptr() + prev.shape[1] == start
+                and prev.shape[1] + width <= stride
+            ):
+                runs[-1] = prev.as_strided((required, prev.shape[1] + width), (stride, 1))
+                continue
+        runs.append(row)
+
+    views = []
+    for run in runs:
+        stride, width = run.stride(0), run.shape[1]
+        if stride == width:
+            page = run[:required].view(num_blocks, factor * width)
+            views.append((page, page.shape[1]))
+        else:
+            for slot in range(factor):
+                views.append((run[slot:required:factor], width))
+    return tuple(views)
 
 
 def _canonicalize_split_cache(
@@ -106,55 +119,46 @@ def _canonicalize_split_cache(
     if not parts or any(not isinstance(part, torch.Tensor) for part in parts):
         raise TypeError("An Ascend KV cache must contain one or more tensors")
 
-    part_block_bytes = tuple(math.prod(part.shape[1:]) * part.element_size() for part in parts)
-    if any(size <= 0 for size in part_block_bytes):
-        raise ValueError("Ascend KV cache components must be non-empty")
+    if any(part.ndim == 0 or part.numel() == 0 for part in parts) or unpadded_page_size_bytes <= 0:
+        raise ValueError("Ascend KV cache pages and components must be non-empty and have a block dimension")
 
-    # Some backends expose component views and an overlapping full-page view.
-    # Use the full view only if it really contains every component's first
-    # physical block; comparing shapes alone can silently omit V or scales.
-    selected: tuple[tuple[torch.Tensor, int], ...] | None = None
-    for part, part_bytes in sorted(zip(parts, part_block_bytes), key=lambda item: item[1], reverse=True):
-        if unpadded_page_size_bytes % part_bytes:
-            continue
-        factor = unpadded_page_size_bytes // part_bytes
-        candidate_start = part.data_ptr()
-        candidate_end = candidate_start + part_bytes
-        candidate_storage_ptr = part.untyped_storage().data_ptr()
-        contains_all_parts = all(
-            other.untyped_storage().data_ptr() == candidate_storage_ptr
-            and candidate_start <= other.data_ptr()
-            and other.data_ptr() + other_bytes <= candidate_end
-            for other, other_bytes in zip(parts, part_block_bytes)
+    # A producer can expose a complete contiguous row and aliases into that
+    # row. Check the physical span of each alias (it may itself be strided).
+    if len(parts) > 1:
+        for full in sorted(parts, key=lambda part: part[0].nbytes, reverse=True):
+            size = full[0].nbytes
+            factor, remainder = divmod(unpadded_page_size_bytes, size)
+            if remainder or not full[:1].is_contiguous() or full.shape[0] < num_blocks * factor:
+                continue
+            for part in parts:
+                span = 1 + sum((n - 1) * s for n, s in zip(part.shape[1:], part.stride()[1:]))
+                if (
+                    part.device != full.device
+                    or part.untyped_storage().data_ptr() != full.untyped_storage().data_ptr()
+                    or part.stride(0) * part.element_size() != full.stride(0) * full.element_size()
+                    or part.shape[0] < num_blocks * factor
+                    or part.data_ptr() < full.data_ptr()
+                    or part.data_ptr() + span * part.element_size() > full.data_ptr() + size
+                ):
+                    break
+            else:
+                parts = (full,)
+                break
+
+    rows = tuple(_kernel_block_rows(part) for part in parts)
+    sizes = tuple(row.shape[1] for row in rows)
+    factor, remainder = divmod(unpadded_page_size_bytes, sum(sizes))
+    if remainder:
+        raise ValueError(
+            f"Ascend KV cache components do not cover one logical page: "
+            f"component_bytes={sizes}, page_size_bytes={unpadded_page_size_bytes}"
         )
-        if contains_all_parts and part.shape[0] >= num_blocks * factor:
-            selected = ((part, part_bytes),)
-            break
-
-    if selected is None:
-        bytes_per_physical_block = sum(part_block_bytes)
-        if unpadded_page_size_bytes % bytes_per_physical_block:
-            raise ValueError(
-                "Ascend KV cache components do not cover one logical page: "
-                f"component_bytes={part_block_bytes}, "
-                f"page_size_bytes={unpadded_page_size_bytes}"
-            )
-        selected = tuple(zip(parts, part_block_bytes))
-
-    bytes_per_physical_block = sum(size for _, size in selected)
-    factor = unpadded_page_size_bytes // bytes_per_physical_block
-    return tuple(
-        (
-            _make_int8_block_view(
-                part,
-                num_blocks,
-                factor,
-                part_bytes,
-            ),
-            part_bytes * factor,
-        )
-        for part, part_bytes in selected
-    )
+    required = num_blocks * factor
+    if any(row.shape[0] < required for row in rows):
+        raise ValueError(f"KV cache tensor has too few physical blocks: expected at least {required}")
+    if factor == 1 or all(row.stride(0) == row.shape[1] for row in rows):
+        return tuple((row[:required].view(num_blocks, size * factor), size * factor) for row, size in zip(rows, sizes))
+    return _interleaved_page_views(rows, num_blocks, factor)
 
 
 class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
@@ -285,11 +289,18 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                             num_blocks,
                             layer_spec.unpadded_page_size_bytes,
                         )
-                        # A page mapping describes the complete local page and
-                        # is valid only when one canonical view covers it. For
-                        # genuinely split K/V refs, leave mapping unset rather
-                        # than applying incorrect offsets to every component.
-                        mapping = mappings.get(layer_name) if len(views) == 1 else None
+                        # Keep an existing layer mapping only if a producer component
+                        # itself covers the whole view. Joining K/V in physical order
+                        # proves local DMA is safe, not a canonical cross-rank order.
+                        mapping = None
+                        if len(views) == 1 and layer_name in mappings:
+                            page, size = views[0]
+                            if any(
+                                part.data_ptr() == page.data_ptr()
+                                and (part[0].nbytes == size or part[0].nbytes == part.stride(0) * part.element_size())
+                                for part in layer_cache
+                            ):
+                                mapping = mappings[layer_name]
                         for view, copy_size_bytes in views:
                             add_view(
                                 layer_name,
