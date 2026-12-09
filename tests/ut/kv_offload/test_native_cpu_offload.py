@@ -189,6 +189,18 @@ def test_split_kv_cache_coalesces_kernel_blocks() -> None:
     assert [copy_size for _, copy_size in views] == [4, 4]
 
 
+def test_split_cache_groups_only_configured_kernel_blocks() -> None:
+    # The ninth physical row is spare capacity. Only the first eight belong
+    # to the four manager blocks, even when the two components share a slab.
+    cache = torch.arange(9 * 6, dtype=torch.int8).view(9, 6)
+    views = _canonicalize_split_cache((cache[:, :2], cache[:, 2:4]), num_blocks=4, unpadded_page_size_bytes=8)
+    assert len(views) == 2
+    for slot, (view, size) in enumerate(views):
+        assert size == 4
+        assert view.stride() == (12, 1)
+        torch.testing.assert_close(view, cache[slot:8:2, :4])
+
+
 def test_extra_physical_blocks_do_not_hide_separate_value_cache() -> None:
     key = torch.empty((10, 2), dtype=torch.int8)
     value = torch.empty((10, 2), dtype=torch.int8)

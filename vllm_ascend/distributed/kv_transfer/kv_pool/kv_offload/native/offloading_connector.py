@@ -28,6 +28,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupRole,
     MambaSpec,
+    group_kernel_blocks,
 )
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
@@ -36,30 +37,30 @@ from vllm.v1.kv_offload.base import (
     CanonicalPageMapping,
 )
 
-from vllm_ascend.core.kv_cache_compat import (
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-)
+from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 
-def _kernel_block_rows(part: torch.Tensor) -> torch.Tensor:
-    """Alias one component as [physical blocks, contiguous payload bytes]."""
-    if not part[:1].is_contiguous():
+def _make_int8_block_view(tensor: torch.Tensor) -> torch.Tensor:
+    """Expose the contiguous bytes of each physical block of a split component."""
+    if not tensor[:1].is_contiguous():
         raise ValueError(
             "Cannot offload an Ascend KV cache whose block payload is "
-            f"non-contiguous: shape={tuple(part.shape)}, stride={part.stride()}"
+            f"non-contiguous: shape={tuple(tensor.shape)}, stride={tensor.stride()}"
         )
-    itemsize = part.element_size()
-    width = math.prod(part.shape[1:]) * itemsize
-    stride = part.stride(0) * itemsize
-    if stride < width:
+    elem_size = tensor.element_size()
+    page_size_bytes = tensor[0].nbytes
+    byte_offset = tensor.storage_offset() * elem_size
+    block_stride_bytes = tensor.stride(0) * elem_size
+    if block_stride_bytes < page_size_bytes:
         raise ValueError(
-            f"Ascend KV cache blocks overlap in storage: stride_bytes={stride}, physical_block_bytes={width}"
+            f"Ascend KV cache blocks overlap in storage: stride_bytes={block_stride_bytes}, "
+            f"physical_block_bytes={page_size_bytes}"
         )
-    raw = torch.empty(0, dtype=torch.int8, device=part.device).set_(part.untyped_storage())
-    return raw.as_strided((part.shape[0], width), (stride, 1), part.storage_offset() * itemsize)
+    return torch.empty(0, dtype=torch.int8, device=tensor.device).set_(
+        tensor.untyped_storage(), byte_offset, (tensor.shape[0], page_size_bytes), (block_stride_bytes, 1)
+    )
 
 
 def _same_storage(left: torch.Tensor, right: torch.Tensor) -> bool:
@@ -96,21 +97,19 @@ def _find_full_row(parts: Sequence[torch.Tensor], num_blocks: int, page_bytes: i
     return full
 
 
-def _interleaved_page_views(
-    rows: tuple[torch.Tensor, ...], num_blocks: int, factor: int
-) -> tuple[tuple[torch.Tensor, int], ...]:
-    """Join adjacent components within a kernel row; skip gaps between payloads."""
-    required = num_blocks * factor
-    runs: list[torch.Tensor] = []
-    for i, row in enumerate(rows):
+def _coalesce_interleaved_parts(parts: tuple[torch.Tensor, ...]) -> list[torch.Tensor]:
+    """Combine components that are adjacent in each physical block."""
+    num_blocks = parts[0].shape[0]
+    views: list[torch.Tensor] = []
+    for i, row in enumerate(parts):
         start, stride, width = row.data_ptr(), row.stride(0), row.shape[1]
-        for other in rows[:i]:
+        for other in parts[:i]:
             if not _same_storage(row, other):
                 continue
             other_start, other_stride, other_width = other.data_ptr(), other.stride(0), other.shape[1]
-            if start >= other_start + (required - 1) * other_stride + other_width:
+            if start >= other_start + (num_blocks - 1) * other_stride + other_width:
                 continue
-            if other_start >= start + (required - 1) * stride + width:
+            if other_start >= start + (num_blocks - 1) * stride + width:
                 continue
             # In a shared repeating slab, disjoint offsets modulo the common
             # stride prove that no pair of rows overlaps, including later pages.
@@ -118,28 +117,19 @@ def _interleaved_page_views(
             if stride != other_stride or offset < other_width or offset + width > stride:
                 raise ValueError("Cannot establish disjoint Ascend KV cache component rows")
 
-        if runs:
-            prev = runs[-1]
+        if views:
+            prev = views[-1]
             if (
                 _same_storage(prev, row)
                 and prev.stride(0) == stride
                 and prev.data_ptr() + prev.shape[1] == start
                 and prev.shape[1] + width <= stride
             ):
-                runs[-1] = prev.as_strided((required, prev.shape[1] + width), (stride, 1))
+                views[-1] = prev.as_strided((num_blocks, prev.shape[1] + width), (stride, 1))
                 continue
-        runs.append(row)
+        views.append(row)
 
-    views = []
-    for run in runs:
-        stride, width = run.stride(0), run.shape[1]
-        if stride == width:
-            page = run[:required].view(num_blocks, factor * width)
-            views.append((page, page.shape[1]))
-        else:
-            for slot in range(factor):
-                views.append((run[slot:required:factor], width))
-    return tuple(views)
+    return views
 
 
 def _canonicalize_split_cache(
@@ -160,20 +150,33 @@ def _canonicalize_split_cache(
         if full is not None:
             parts = (full,)
 
-    rows = tuple(_kernel_block_rows(part) for part in parts)
-    sizes = tuple(row.shape[1] for row in rows)
-    factor, remainder = divmod(unpadded_page_size_bytes, sum(sizes))
+    part_block_bytes = tuple(part[0].nbytes for part in parts)
+    factor, remainder = divmod(unpadded_page_size_bytes, sum(part_block_bytes))
     if remainder:
         raise ValueError(
-            f"Ascend KV cache components do not cover one logical page: "
-            f"component_bytes={sizes}, page_size_bytes={unpadded_page_size_bytes}"
+            "Ascend KV cache components do not cover one logical page: "
+            f"component_bytes={part_block_bytes}, page_size_bytes={unpadded_page_size_bytes}"
         )
-    required = num_blocks * factor
-    if any(row.shape[0] < required for row in rows):
-        raise ValueError(f"KV cache tensor has too few physical blocks: expected at least {required}")
-    if factor == 1 or all(row.stride(0) == row.shape[1] for row in rows):
-        return tuple((row[:required].view(num_blocks, size * factor), size * factor) for row, size in zip(rows, sizes))
-    return _interleaved_page_views(rows, num_blocks, factor)
+    required_blocks = num_blocks * factor
+    if any(part.shape[0] < required_blocks for part in parts):
+        raise ValueError(f"KV cache tensor has too few physical blocks: expected at least {required_blocks}")
+
+    # group_kernel_blocks groups all input rows. Extra physical capacity is
+    # not part of a manager page, so bound the input before grouping.
+    block_views = tuple(_make_int8_block_view(part)[:required_blocks] for part in parts)
+    if factor > 1 and any(tensor.stride(0) > tensor.shape[1] for tensor in block_views):
+        block_views = tuple(_coalesce_interleaved_parts(block_views))
+
+    views = []
+    for tensor in block_views:
+        ref = group_kernel_blocks(tensor, num_blocks)
+        page_size_bytes = factor * tensor.shape[1]
+        if factor == 1 or tensor.stride(0) == tensor.shape[1]:
+            views.append((ref.view(num_blocks, page_size_bytes), page_size_bytes))
+        else:
+            # Each kernel block position is a contiguous transfer region.
+            views.extend((view, view.shape[1]) for view in ref.unbind(1))
+    return tuple(views)
 
 
 class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
@@ -192,26 +195,9 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
         # extra non-prefix-cacheable groups (e.g. DeepSeek-V4.1 Engram and
         # sparse attention); registering those here would make the group count
         # diverge from GPULoadStoreSpec.group_sizes and misalign block ids.
-        selected_groups = tuple(
-            kv_cache_config.kv_cache_groups[group_id] for group_id in get_offloading_group_ids(kv_cache_config)
-        )
-
-        requires_layout_adaptation = False
-        for group in selected_groups:
-            group_spec = get_group_layout(group)
-            per_layer_specs = group_spec.kv_cache_specs if isinstance(group_spec, UniformTypeKVCacheSpecs) else {}
-            for layer_name in group.layer_names:
-                layer_spec = per_layer_specs.get(layer_name, group_spec)
-                layer_cache = kv_caches[layer_name]
-                if (isinstance(layer_spec, AttentionSpec) and not isinstance(layer_cache, torch.Tensor)) or (
-                    isinstance(layer_spec, MambaSpec) and isinstance(layer_cache, list)
-                ):
-                    requires_layout_adaptation = True
-                    break
-            if requires_layout_adaptation:
-                break
-
-        if not requires_layout_adaptation:
+        selected_group_ids = get_offloading_group_ids(kv_cache_config)
+        selected_groups = tuple(kv_cache_config.kv_cache_groups[group_id] for group_id in selected_group_ids)
+        if all(isinstance(kv_caches[name], torch.Tensor) for group in selected_groups for name in group.layer_names):
             super().register_kv_caches(kv_caches)  # type: ignore[arg-type]
             return
 
@@ -227,9 +213,9 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
             for layer_name in get_kv_cache_tensor_layers(kv_tensor)
         }
 
-        canonical_tensors: list[CanonicalKVCacheTensor] = []
+        block_tensors: list[CanonicalKVCacheTensor] = []
         tensor_indices: dict[tuple[int, int, int], int] = {}
-        refs_by_layer: dict[str, list[CanonicalKVCacheRef]] = {}
+        block_data_refs: dict[str, list[CanonicalKVCacheRef]] = {}
 
         def add_view(
             layer_name: str,
@@ -240,9 +226,9 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
             key = (tensor.data_ptr(), tensor.stride(0), tensor.shape[1])
             tensor_idx = tensor_indices.get(key)
             if tensor_idx is None:
-                tensor_idx = len(canonical_tensors)
+                tensor_idx = len(block_tensors)
                 tensor_indices[key] = tensor_idx
-                canonical_tensors.append(
+                block_tensors.append(
                     CanonicalKVCacheTensor(
                         tensor=tensor,
                         page_size_bytes=tensor.shape[1],
@@ -250,7 +236,7 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                 )
             if mapping is not None:
                 assert mapping.local_page_size_bytes == copy_size_bytes
-            refs_by_layer.setdefault(layer_name, []).append(
+            block_data_refs.setdefault(layer_name, []).append(
                 CanonicalKVCacheRef(
                     tensor_idx=tensor_idx,
                     page_size_bytes=copy_size_bytes,
@@ -258,18 +244,16 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                 )
             )
 
-        for group in selected_groups:
-            group_spec = get_group_layout(group)
-            per_layer_specs = group_spec.kv_cache_specs if isinstance(group_spec, UniformTypeKVCacheSpecs) else {}
-            for layer_name in group.layer_names:
-                if layer_name in refs_by_layer:
+        for kv_cache_group in selected_groups:
+            per_layer_specs = get_group_layer_layouts(kv_cache_group)
+            for layer_name, layer_kv_cache_spec in per_layer_specs.items():
+                if layer_name in block_data_refs:
                     continue
-                layer_spec = per_layer_specs.get(layer_name, group_spec)
                 layer_cache = kv_caches[layer_name]
 
-                if isinstance(layer_spec, AttentionSpec):
+                if isinstance(layer_kv_cache_spec, AttentionSpec):
                     if isinstance(layer_cache, torch.Tensor):
-                        page_size_bytes = layer_spec.page_size_bytes
+                        page_size_bytes = layer_kv_cache_spec.page_size_bytes
                         element_size = layer_cache.element_size()
                         block_stride_bytes = (
                             layer_cache.stride(0) * element_size
@@ -288,12 +272,12 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                         add_view(
                             layer_name,
                             view,
-                            layer_spec.unpadded_page_size_bytes,
+                            layer_kv_cache_spec.unpadded_page_size_bytes,
                             mappings.get(layer_name),
                         )
                     elif isinstance(layer_cache, (tuple, list)):
-                        if group.role is KVCacheGroupRole.HISPARSE_INDEXER and isinstance(
-                            layer_spec, AscendSFAIndexerCacheSpec
+                        if kv_cache_group.role is KVCacheGroupRole.HISPARSE_INDEXER and isinstance(
+                            layer_kv_cache_spec, AscendSFAIndexerCacheSpec
                         ):
                             from vllm_ascend.hisparse.binding import hisparse_indexer_transfer_views
 
@@ -302,7 +286,7 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                         views = _canonicalize_split_cache(
                             layer_cache,
                             num_blocks,
-                            layer_spec.unpadded_page_size_bytes,
+                            layer_kv_cache_spec.unpadded_page_size_bytes,
                         )
                         # Keep an existing layer mapping only if a producer component
                         # itself covers the whole view. Joining K/V in physical order
@@ -325,13 +309,13 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                             )
                     else:
                         raise TypeError(f"Unsupported KV cache type for {layer_name}: {type(layer_cache).__name__}")
-                elif isinstance(layer_spec, MambaSpec):
+                elif isinstance(layer_kv_cache_spec, MambaSpec):
                     if not isinstance(layer_cache, list) or not layer_cache:
                         raise TypeError(f"Mamba KV cache for {layer_name} must be a non-empty list")
                     unpadded_page_size_bytes = sum(
                         math.prod(state.shape[1:]) * state.element_size() for state in layer_cache
                     )
-                    expected_page_size_bytes = replace(layer_spec, page_size_padded=None).page_size_bytes
+                    expected_page_size_bytes = replace(layer_kv_cache_spec, page_size_padded=None).page_size_bytes
                     if unpadded_page_size_bytes != expected_page_size_bytes:
                         raise ValueError(
                             f"Mamba KV cache page size mismatch for {layer_name}: "
@@ -345,20 +329,20 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                     ):
                         add_view(layer_name, view, copy_size_bytes)
                 else:
-                    raise NotImplementedError(f"Unsupported KV cache spec: {type(layer_spec).__name__}")
+                    raise NotImplementedError(f"Unsupported KV cache spec: {type(layer_kv_cache_spec).__name__}")
 
         group_data_refs: list[list[CanonicalKVCacheRef]] = []
         for group in selected_groups:
             group_refs: list[CanonicalKVCacheRef] = []
             for layer_name in group.layer_names:
-                group_refs.extend(refs_by_layer[layer_name])
+                group_refs.extend(block_data_refs[layer_name])
             group_data_refs.append(group_refs)
 
-        if not canonical_tensors:
+        if not block_tensors:
             raise ValueError("No KV cache tensors were registered for native offloading")
         self._init_worker(
             CanonicalKVCaches(
-                tensors=canonical_tensors,
+                tensors=block_tensors,
                 group_data_refs=group_data_refs,
             )
         )
