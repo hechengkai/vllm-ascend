@@ -98,10 +98,11 @@ class AscendW4A4MXFP4DynamicLinearMethod(AscendLinearScheme):
     # Row-parallel shards may start halfway through a global MX group.
     supports_unaligned_tp_groups = True
 
-    def __init__(self):
+    def __init__(self, *, group_size: int | None = None) -> None:
         require_mx_weight_format(WeightFormat.MXFP4)
-        vllm_config = get_current_vllm_config()
-        self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
+        if group_size is None:
+            group_size = get_current_vllm_config().quant_config.quant_description.get("group_size", 32)
+        self.group_size = group_size
 
     def get_weight(self, input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
         weight_name = "weight_packed" if _use_compressed_tensors_mxfp4_weight_names() else "weight"
@@ -228,10 +229,11 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
     fused_activations = frozenset({"silu"})
     supports_eplb = True
 
-    def __init__(self):
+    def __init__(self, *, group_size: int | None = None) -> None:
         require_mx_weight_format(WeightFormat.MXFP4)
-        vllm_config = get_current_vllm_config()
-        self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
+        if group_size is None:
+            group_size = get_current_vllm_config().quant_config.quant_description.get("group_size", 32)
+        self.group_size = group_size
         # Stored on scheme because supports_fused_activation(activation) does not receive layer.
         self._swiglu_oai_weight_ready = False
 

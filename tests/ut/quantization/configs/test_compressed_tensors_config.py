@@ -7,7 +7,7 @@ from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import RowParallelLinear, UnquantizedLinearMethod
 
 from tests.ut.base import TestBase
-from tests.ut.quantization.conftest_quantization import COMPRESSED_TENSORS_W8A8_CONFIG
+from tests.ut.quantization.conftest_quantization import COMPRESSED_TENSORS_W8A8_CONFIG, create_mock_vllm_config
 from vllm_ascend.quantization.configs.compressed_tensors_config import AscendCompressedTensorsConfig
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod
@@ -91,7 +91,7 @@ class TestAscendCompressedTensorsQuanType(TestBase):
         input_q = self._make_mx_quant(num_bits=8, dynamic=True)
         result = self.config._detect_quant_type(weight, input_q, "mxfp4-pack-quantized")
         self.assertEqual(result, "W4A8_MXFP")
-        self.assertEqual(self.config.quant_description["group_size"], 32)
+        self.assertNotIn("group_size", self.config.quant_description)
 
     def test_mxfp4_mxfp8_dynamic_from_runtime_override(self):
         config = {
@@ -141,14 +141,17 @@ class TestAscendCompressedTensorsQuanType(TestBase):
     def test_native_mxfp4_selects_w4a8(self):
         result = self.config._detect_quant_type(self._make_mx_quant(), None, "mxfp4-pack-quantized")
         self.assertEqual(result, "W4A8_MXFP")
-        self.assertEqual(self.config.quant_description["group_size"], 32)
+        self.assertNotIn("group_size", self.config.quant_description)
 
     def test_native_mxfp4_uses_global_format(self):
         self.config.quant_format = "mxfp4-pack-quantized"
         result = self.config._detect_quant_type(self._make_mx_quant(), None, None)
         self.assertEqual(result, "W4A8_MXFP")
 
-    def test_native_mxfp4_from_checkpoint_config(self):
+    @patch("vllm_ascend.quantization.methods.base.get_current_hardware_profile")
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
+    def test_native_mxfp4_from_checkpoint_config(self, current_config, profile):
+        profile.return_value.supports_weight_format.return_value = True
         config = {
             "quant_method": "compressed-tensors",
             "format": "mxfp4-pack-quantized",
@@ -171,11 +174,15 @@ class TestAscendCompressedTensorsQuanType(TestBase):
         parsed = AscendCompressedTensorsConfig.from_config(config)
         scheme = parsed.target_scheme_map["Linear"]
         self.assertIsNone(scheme["input_activations"])
-        with patch("vllm_ascend.quantization.methods.get_scheme_class") as get_scheme_class:
-            result = parsed._create_scheme_for_layer_type(scheme["weights"], None, scheme["format"], "moe")
-        get_scheme_class.assert_called_once_with("W4A8_MXFP", "moe")
-        self.assertIs(result, get_scheme_class.return_value.return_value)
-        self.assertEqual(parsed.quant_description["group_size"], 32)
+        # A conflicting model-wide size exposes schemes that ignore the per-layer group size.
+        current_config.return_value = create_mock_vllm_config(quant_description={"group_size": 128})
+        linear = parsed._create_scheme_for_layer_type(scheme["weights"], None, scheme["format"], "linear")
+        moe = parsed._create_scheme_for_layer_type(scheme["weights"], None, scheme["format"], "moe")
+        linear_params = linear.get_pergroup_param(256, 32, torch.bfloat16)
+        moe_params = moe.get_dynamic_quant_param(2, 128, 256, torch.bfloat16)
+        self.assertEqual(linear_params["weight_scale"].shape, (32, 8))
+        self.assertEqual(moe_params["w13_weight_scale"].shape, (2, 256, 8))
+        self.assertNotIn("group_size", parsed.quant_description)
         self.assertNotIn("group_size", config)
 
         parsed.ignore.append("model.layers.0.mlp")
@@ -200,6 +207,7 @@ class TestAscendCompressedTensorsQuanType(TestBase):
                 registry.reset_mock()
                 self.config._create_scheme_for_layer_type(self._make_mx_quant(), inputs, "mxfp4-pack-quantized", layer)
                 registry.assert_called_once_with(expected, layer)
+                registry.return_value.assert_called_once_with(group_size=32)
 
     @patch("vllm_ascend.quantization.configs.compressed_tensors_config.get_current_vllm_config_or_none")
     def test_native_mxfp4_unsupported_activation(self, current_config):
@@ -233,6 +241,7 @@ class TestAscendCompressedTensorsQuanType(TestBase):
         input_q = self._make_mx_quant(num_bits=8, dynamic=True)
         result = self.config._detect_quant_type(weight, input_q, "mxfp8-quantized")
         self.assertEqual(result, "W8A8_MXFP8")
+        self.assertNotIn("group_size", self.config.quant_description)
 
     def test_mixed_precision_preserves_input_activations(self):
         from compressed_tensors.quantization.quant_scheme import MXFP4

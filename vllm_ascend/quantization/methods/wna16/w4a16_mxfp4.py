@@ -61,10 +61,11 @@ class AscendW4A16MXFP4FusedMoEMethod(AscendMoEScheme):
     # gmm1+act+quant kernel: the action method runs gmm1 -> activation -> gmm2.
     fused_activations = frozenset()
 
-    def __init__(self) -> None:
+    def __init__(self, *, group_size: int | None = None) -> None:
         require_mx_weight_format(WeightFormat.MXFP4)
-        vllm_config = get_current_vllm_config()
-        self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
+        if group_size is None:
+            group_size = get_current_vllm_config().quant_config.quant_description.get("group_size", 32)
+        self.group_size = group_size
 
     def get_weight(
         self,

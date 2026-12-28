@@ -70,10 +70,11 @@ class AscendW4A8MXFPDynamicLinearMethod(AscendLinearScheme):
     )
     supports_weight_switch = True
 
-    def __init__(self):
+    def __init__(self, *, group_size: int | None = None) -> None:
         require_mx_weight_format(WeightFormat.MXFP4)
-        vllm_config = get_current_vllm_config()
-        self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
+        if group_size is None:
+            group_size = get_current_vllm_config().quant_config.quant_description.get("group_size", 32)
+        self.group_size = group_size
 
     @staticmethod
     def get_weight(input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
@@ -174,10 +175,12 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
     act_quant_type: torch.dtype = torch.float8_e4m3fn
     fused_activations = frozenset({"silu", "situ"})
 
-    def __init__(self):
+    def __init__(self, *, group_size: int | None = None) -> None:
         require_mx_weight_format(WeightFormat.MXFP4)
         vllm_config = get_current_vllm_config()
-        self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
+        if group_size is None:
+            group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
+        self.group_size = group_size
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
         text = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
         # This adapter owns the checkpoint layout used by V4.1 target and DSpark.

@@ -101,12 +101,7 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "AscendCompressedTensorsConfig":
-        import copy
-
-        # Follow upstream VllmConfig.get_quantization_config() to keep worker-side
-        # group_size updates out of the HF config used for cache keys.
-        config = copy.deepcopy(config)
-        ignore: list[str] = cast(list[str], config.get("ignore", []))
+        ignore = list(config.get("ignore") or [])
         quant_format = cast(str, config.get("format"))
         target_scheme_map = cls._quantization_scheme_map_from_config(config=config)
 
@@ -334,6 +329,9 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
                 f"quant_type={quant_type}, layer_type={layer_type}."
             )
 
+        # MX group sizes belong to the matched layer. Writing them to the HF config changes the KV cache key.
+        if quant_type in {"W4A8_MXFP", "W4A4_MXFP4", "W8A8_MXFP8", "W4A16_MXFP4"}:
+            return scheme_cls(group_size=weight_quant.group_size)
         return scheme_cls()
 
     def _detect_quant_type(
@@ -357,8 +355,6 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         # use the per-layer format if defined, otherwise, use global format
         format = format if format is not None else self.quant_format
         if self._is_only_weight_mxfp4_packed(weight_quant, input_quant, format):
-            assert self.quant_description is not None
-            self.quant_description["group_size"] = weight_quant.group_size
             if layer_type == "moe":
                 activation, specified = user_activation_override("moe", get_current_vllm_config_or_none())
                 if specified:
@@ -376,8 +372,6 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
             num_bits=4,
             input_num_bits=8,
         ):
-            assert self.quant_description is not None
-            self.quant_description["group_size"] = weight_quant.group_size or 32
             return "W4A8_MXFP"
 
         # MXFP8: static FP8 group-wise weights + dynamic FP8 group-wise activations.
@@ -386,8 +380,6 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
             input_quant=input_quant,
             num_bits=8,
         ):
-            assert self.quant_description is not None
-            self.quant_description["group_size"] = weight_quant.group_size or 32
             return "W8A8_MXFP8"
 
         # MXFP4: static packed FP4 group-wise weights + dynamic FP4 group-wise activations.
@@ -396,8 +388,6 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
             input_quant=input_quant,
             num_bits=4,
         ):
-            assert self.quant_description is not None
-            self.quant_description["group_size"] = weight_quant.group_size or 32
             return "W4A4_MXFP4"
 
         if act_quant_format and input_quant is not None:

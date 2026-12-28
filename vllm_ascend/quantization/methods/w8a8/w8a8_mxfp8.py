@@ -107,11 +107,13 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
     supports_weight_switch = True
     supports_unaligned_tp_groups = True
 
-    def __init__(self):
+    def __init__(self, *, group_size: int | None = None) -> None:
         require_mx_weight_format(WeightFormat.MXFP8)
         vllm_config = get_current_vllm_config()
-        quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
-        self.group_size = quant_description.get("group_size", 32)
+        if group_size is None:
+            quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
+            group_size = quant_description.get("group_size", 32)
+        self.group_size = group_size
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
 
     def prepare_layer_for_parallel_weight_load(
@@ -438,11 +440,13 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
     fused_activations = frozenset({"silu", "swiglustep"})
     supports_eplb = True
 
-    def __init__(self, *, w13_num_shards: int = 2):
+    def __init__(self, *, w13_num_shards: int = 2, group_size: int | None = None) -> None:
         require_mx_weight_format(WeightFormat.MXFP8)
         vllm_config = get_current_vllm_config()
-        quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
-        self.group_size = quant_description.get("group_size", 32)
+        if group_size is None:
+            quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
+            group_size = quant_description.get("group_size", 32)
+        self.group_size = group_size
         self.w13_num_shards = w13_num_shards
         if w13_num_shards == 1:
             self.supported_non_gated_activations = frozenset({MoEActivation.RELU2_NO_MUL.value})
