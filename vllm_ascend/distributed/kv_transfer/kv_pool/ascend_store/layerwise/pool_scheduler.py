@@ -263,8 +263,30 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             return target_token_len
         return min(target_token_len, len(request.all_token_ids))
 
+    def _restores_previous_step(self, num_current_tokens: int) -> bool:
+        return self.layerwise_offload and num_current_tokens > 0
+
+    def get_sync_loads(self, scheduler_output: SchedulerOutput, sync_prefix_hits: dict[str, int]) -> dict[str, int]:
+        if not self.layerwise_offload:
+            return sync_prefix_hits
+
+        loads = sync_prefix_hits.copy()
+        # Reused layer buffers can require the entire prefix, including local
+        # hits that did not allocate any new external tokens.
+        for req in scheduler_output.scheduled_new_reqs:
+            spec = self.load_specs.get(req.req_id)
+            if spec is not None and spec.can_load and spec.kvpool_cached_tokens > 0:
+                loads[req.req_id] = 0
+
+        if self.can_put:
+            cached = scheduler_output.scheduled_cached_reqs
+            for rid, tokens in zip(cached.req_ids, cached.num_computed_tokens, strict=True):
+                if rid not in self._preempted_req_ids and self._restores_previous_step(tokens):
+                    loads[rid] = 0
+        return loads
+
     def _running_load_spec(self, request_tracker: RequestTracker, num_current_tokens: int) -> LoadSpec | None:
-        if self.layerwise_offload and num_current_tokens > 0:
+        if self._restores_previous_step(num_current_tokens):
             return LoadSpec(
                 vllm_cached_tokens=num_current_tokens,
                 kvpool_cached_tokens=num_current_tokens,

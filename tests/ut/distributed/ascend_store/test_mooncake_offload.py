@@ -255,13 +255,14 @@ class TestMooncakeOffload(unittest.TestCase):
                 self.assertEqual(set(store.objects), expected)
                 self.assertFalse(store.complete)
 
-    def test_missing_required_prefix_reports_invalid_blocks(self):
+    def test_missing_required_prefix_reports_sync_failure_once(self):
         worker, _, _ = self.make_ring()
         metadata = self.make_metadata()
         metadata.add_request(self.request(32, previous=16))
         worker.prepare_layerwise_step(metadata)
-        self.assertTrue(worker._layer_load_aborted.is_set())
-        self.assertTrue(worker.get_block_ids_with_load_errors())
+        self.assertEqual(worker.get_failed_sync_requests(), {"request"})
+        self.assertEqual(worker.get_failed_sync_requests(), set())
+        self.assertFalse(worker.get_block_ids_with_load_errors())
         self.assertFalse(worker.m_store.open_reads)
 
     def test_failed_offload_write_allows_retry(self):
@@ -421,6 +422,22 @@ class TestMooncakeOffload(unittest.TestCase):
         arrays[0].fill(255)
         self.run_step(worker, arrays, request, 32)
         self.assertFalse(errors)
+
+    def test_sync_loads_cover_restores_without_new_external_tokens(self):
+        scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+        scheduler.layerwise_offload = True
+        scheduler.can_put = True
+        scheduler._preempted_req_ids = set()
+        scheduler.load_specs = {"local": SimpleNamespace(can_load=True, kvpool_cached_tokens=32)}
+        step = SimpleNamespace(
+            scheduled_new_reqs=[SimpleNamespace(req_id="local")],
+            scheduled_cached_reqs=SimpleNamespace(req_ids=["running", "cold"], num_computed_tokens=[48, 0]),
+        )
+        hits = {"external": 16}
+        self.assertEqual(scheduler.get_sync_loads(step, hits), {"external": 16, "local": 0, "running": 0})
+        self.assertEqual(hits, {"external": 16})
+        scheduler.layerwise_offload = False
+        self.assertEqual(scheduler.get_sync_loads(step, hits), hits)
 
     def test_hbm_hit_still_prepares_a_store_load_without_new_blocks(self):
         scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)

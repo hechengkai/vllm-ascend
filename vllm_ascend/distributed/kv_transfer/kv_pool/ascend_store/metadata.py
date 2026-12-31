@@ -446,10 +446,6 @@ class AscendStoreKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     completed_events: dict[int, int] = field(default_factory=dict)
     """key: event_id, value: completed worker count"""
 
-    # Only synchronous layerwise reads use this channel. Block IDs are
-    # local to a cache group, including when multiple ranks share a page.
-    invalid_block_ids_by_group: tuple[set[int], ...] = ()
-
     def aggregate(self, other: KVConnectorWorkerMetadata) -> KVConnectorWorkerMetadata:
         assert isinstance(other, AscendStoreKVConnectorWorkerMetadata), (
             "aggregate worker metadata must be type of AscendStoreKVConnectorWorkerMetadata"
@@ -459,8 +455,4 @@ class AscendStoreKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
         for event_id, count in other.completed_events.items():
             merged[event_id] = merged.get(event_id, 0) + count
 
-        left, right = self.invalid_block_ids_by_group, other.invalid_block_ids_by_group
-        invalid = left or right
-        if left and right:
-            invalid = tuple(a | b for a, b in zip(left, right, strict=True))
-        return AscendStoreKVConnectorWorkerMetadata(completed_events=merged, invalid_block_ids_by_group=invalid)
+        return AscendStoreKVConnectorWorkerMetadata(completed_events=merged)

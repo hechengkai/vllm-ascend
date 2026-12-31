@@ -70,14 +70,14 @@ class _BlockedWrites(NamedTuple):
 class LayerwiseLoadFailures:
     """Track failed GETs for one step and suppress dependent writes.
 
-    Only failed pages are reported. Affected requests must skip writes in
+    Report affected requests once. They must also skip writes in
     every group, including writes already queued before the failure.
     """
 
     def __init__(self, requests: list[ReqMeta], num_groups: int):
         self._requests = requests
         self._num_groups = num_groups
-        self.invalid: tuple[set[int], ...] = ()
+        self._failed_sync_requests: set[str] = set()
         self.blocked = _BlockedWrites()
         self._lock = threading.Lock()
 
@@ -91,10 +91,6 @@ class LayerwiseLoadFailures:
         if not bad:
             return
         with self._lock:
-            if not self.invalid:
-                self.invalid = tuple(set() for _ in range(self._num_groups))
-            self.invalid[group].update(bad)
-
             # A deduplicated GET can supply the same page to several requests.
             owners = [
                 req
@@ -104,14 +100,15 @@ class LayerwiseLoadFailures:
                 and not bad.isdisjoint(req.block_ids_by_group[group])
             ]
             if owners:
+                self._failed_sync_requests.update(req.req_id for req in owners)
                 # Publish one immutable snapshot for the sender's queued layers.
                 self.blocked = self.blocked.including(owners, self._num_groups)
 
-    def take_invalid_blocks(self) -> tuple[set[int], ...]:
-        # Report once. Queued saves still need this step's write exclusions.
+    def take_failed_sync_requests(self) -> set[str]:
+        # Draining the report must not re-enable queued writes.
         with self._lock:
-            invalid, self.invalid = self.invalid, ()
-            return invalid
+            failed, self._failed_sync_requests = self._failed_sync_requests, set()
+            return failed
 
 
 @dataclass(frozen=True)

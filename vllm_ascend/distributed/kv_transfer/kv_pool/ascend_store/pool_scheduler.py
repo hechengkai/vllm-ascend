@@ -379,6 +379,9 @@ class BaseKVPoolScheduler(ABC):
         """Choose the token length to record for a running request."""
         return min(request.num_computed_tokens + num_new_tokens, len(request.all_token_ids))
 
+    def get_sync_loads(self, scheduler_output: SchedulerOutput, sync_prefix_hits: dict[str, int]) -> dict[str, int]:
+        return sync_prefix_hits
+
     def _running_load_spec(self, request_tracker: RequestTracker, num_current_tokens: int) -> LoadSpec | None:
         """Describe a load required by the current running step."""
         return None

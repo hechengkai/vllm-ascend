@@ -998,6 +998,9 @@ class BaseKVPoolWorker(ABC):
             self._record_invalid_blocks_ids([block_id for block_id in request.block_ids if block_id != NULL_BLOCK_ID])
         self._save_disabled.set()
 
+    def get_failed_sync_requests(self) -> set[str]:
+        return self.load_failures.take_failed_sync_requests() if self.load_failures is not None else set()
+
     def get_failed_requests(self) -> set[str]:
         with self._invalid_block_ids_lock:
             failed = self._failed_requests.copy()
@@ -1600,10 +1603,7 @@ class BaseKVPoolWorker(ABC):
 
     def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
         events = self._take_completed_events()
-        invalid = self.load_failures.take_invalid_blocks() if self.load_failures is not None else ()
-        if not events and not invalid:
-            return None
-        return AscendStoreKVConnectorWorkerMetadata(completed_events=events or {}, invalid_block_ids_by_group=invalid)
+        return AscendStoreKVConnectorWorkerMetadata(completed_events=events) if events else None
 
 
 class KVPoolWorker(BaseKVPoolWorker):

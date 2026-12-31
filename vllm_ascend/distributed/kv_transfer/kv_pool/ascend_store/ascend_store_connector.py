@@ -360,6 +360,10 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.update_state_after_alloc(request, blocks, num_external_tokens)
 
+    def get_sync_loads(self, scheduler_output: SchedulerOutput, sync_prefix_hits: dict[str, int]) -> dict[str, int]:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_sync_loads(scheduler_output, sync_prefix_hits)
+
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
@@ -628,7 +632,10 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         failed = self.connector_worker.get_failed_requests()
         return KVConnectorTransferResults(
-            finished_sending=done_sending, finished_recving=done_recving, failed_recving=failed
+            finished_sending=done_sending,
+            finished_recving=done_recving,
+            failed_recving=failed,
+            failed_sync_recving=self.connector_worker.get_failed_sync_requests(),
         )
 
     def get_block_ids_with_load_errors(self) -> set[int]:

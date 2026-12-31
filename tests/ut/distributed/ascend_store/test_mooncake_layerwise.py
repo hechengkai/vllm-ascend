@@ -162,13 +162,11 @@ class TestMooncakeLayerBatchBuilder(unittest.TestCase):
 
 
 class TestLayerwiseLoadFailures(unittest.TestCase):
-    def test_grouped_worker_metadata_preserves_lease_events(self):
-        left = AscendStoreKVConnectorWorkerMetadata({1: 1}, ({3}, {8}))
-        right = AscendStoreKVConnectorWorkerMetadata({1: 1, 2: 1}, ({4}, set()))
-        combined = left.aggregate(right)
-        self.assertEqual(combined.completed_events, {1: 2, 2: 1})
-        self.assertEqual(combined.invalid_block_ids_by_group, ({3, 4}, {8}))
-        self.assertEqual(left.invalid_block_ids_by_group, ({3}, {8}))
+    def test_worker_metadata_preserves_lease_events(self):
+        left = AscendStoreKVConnectorWorkerMetadata({1: 1})
+        right = AscendStoreKVConnectorWorkerMetadata({1: 1, 2: 1})
+        self.assertEqual(left.aggregate(right).completed_events, {1: 2, 2: 1})
+        self.assertEqual(left.completed_events, {1: 1})
 
     def test_gva_failed_batch_does_not_publish_queued_writes(self):
         bad = ReqMeta("bad", block_ids=[2])
@@ -186,7 +184,7 @@ class TestLayerwiseLoadFailures(unittest.TestCase):
         receiver.request_queue.put(task)
         receiver._handle_request(task)
         self.assertTrue(receiver.layer_load_finished_events[0].is_set())
-        self.assertEqual(failures.invalid, ({2},))
+        self.assertEqual(failures.take_failed_sync_requests(), {"bad"})
         self.assertFalse(receiver.load_disabled.is_set())
 
         sender = KVCacheStoreLayerSendingThread(*args, 1, [threading.Event()], [MagicMock()])
@@ -223,7 +221,8 @@ class TestLayerwiseLoadFailures(unittest.TestCase):
         receiver.load_failures = failures
         meta = LayerRangeReqMeta(["running"], 0, [8], ["bad"], [[100]], [[10]], [[0]])
         receiver._handle_range_request(meta, SimpleNamespace(is_last_chunks=[False]), group_id=1)
-        self.assertEqual(failures.invalid, (set(), {8}))
+        self.assertEqual(failures.take_failed_sync_requests(), {"running", "shared"})
+        self.assertEqual(failures.take_failed_sync_requests(), set())
         self.assertEqual(failures.affected, {"running", "shared"})
         sender = KVCacheStoreLayerSendingThread(
             store,
