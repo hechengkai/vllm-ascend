@@ -433,11 +433,14 @@ class TestMooncakeOffload(unittest.TestCase):
             scheduled_new_reqs=[SimpleNamespace(req_id="local")],
             scheduled_cached_reqs=SimpleNamespace(req_ids=["running", "cold"], num_computed_tokens=[48, 0]),
         )
-        hits = {"external": 16}
-        self.assertEqual(scheduler.get_sync_loads(step, hits), {"external": 16, "local": 0, "running": 0})
-        self.assertEqual(hits, {"external": 16})
+        sync_kv_load_start_tokens = {"external": 16, "local": 16}
+        scheduler.register_sync_kv_loads(step, sync_kv_load_start_tokens)
+        self.assertEqual(sync_kv_load_start_tokens, {"external": 16, "local": 0, "running": 0})
+
         scheduler.layerwise_offload = False
-        self.assertEqual(scheduler.get_sync_loads(step, hits), hits)
+        sync_kv_load_start_tokens = {"external": 16}
+        scheduler.register_sync_kv_loads(step, sync_kv_load_start_tokens)
+        self.assertEqual(sync_kv_load_start_tokens, {"external": 16})
 
     def test_hbm_hit_still_prepares_a_store_load_without_new_blocks(self):
         scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)

@@ -360,9 +360,11 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.update_state_after_alloc(request, blocks, num_external_tokens)
 
-    def get_sync_loads(self, scheduler_output: SchedulerOutput, sync_prefix_hits: dict[str, int]) -> dict[str, int]:
+    def register_sync_kv_loads(
+        self, scheduler_output: SchedulerOutput, sync_kv_load_start_tokens: dict[str, int]
+    ) -> None:
         assert self.connector_scheduler is not None
-        return self.connector_scheduler.get_sync_loads(scheduler_output, sync_prefix_hits)
+        self.connector_scheduler.register_sync_kv_loads(scheduler_output, sync_kv_load_start_tokens)
 
     def build_connector_meta(
         self,
